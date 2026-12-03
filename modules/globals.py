@@ -1,13 +1,11 @@
-# --- START OF FILE globals.py ---
-
 import os
-from typing import List, Dict, Any
+from typing import Any, List, Dict
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 WORKFLOW_DIR = os.path.join(ROOT_DIR, "workflow")
 
 file_types = [
-    ("Image", ("*.png", "*.jpg", "*.jpeg", "*.gif", "*.bmp")),
+    ("Image", ("*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp")),
     ("Video", ("*.mp4", "*.mkv")),
 ]
 
@@ -56,7 +54,12 @@ fp_ui: Dict[str, bool] = {"face_enhancer": False, "face_enhancer_gpen256": False
 
 # Face Swapper Specific Options
 face_swapper_enabled: bool = True # General toggle for the swapper processor
-swapper_model: str = "simswap"  # Model choice: "inswapper", "hififace" or "simswap"
+swapper_model: str = "simswap"  # Model choice: "inswapper", "hififace", "simswap", "hyperswap", "hyperswap-1b"
+
+# Live-preview face enhancer model. GPEN-BFR-256 runs at ~50 ms/frame vs
+# ~108 ms for GFPGAN-512 on M4 Pro (2.2x), at lower restoration quality.
+# File (image/video) processing always uses GFPGAN-512 regardless.
+live_enhancer_model: str = "gpen256"  # "gpen256" | "gfpgan"
 opacity: float = 1.0              # Blend factor for the swapped face (0.0-1.0)
 sharpness: float = 0.15            # Sharpness enhancement for swapped face (0.0-1.0+)
 
@@ -72,7 +75,8 @@ mouth_mask_size: float = 0.0       # Mouth mask size (0-100; 0=off, 100=mouth to
 enable_interpolation: bool = True # Toggle temporal smoothing
 interpolation_weight: float = 0  # Blend weight for current frame (0.0-1.0). Lower=smoother.
 chin_blend_weight: float = 0.5   # Strength of custom chin mask blending (0.0-1.0)
-# --- END: Added for Frame Interpolation ---
+dual_session: bool = False       # EKSPERYMENTALNE: +29% śr. FPS, ale skaczący frame pacing (patrz TODO.md 2.3)
+swapper_pool: "Any | None" = None  # Referencja do SwapperPool (dla stop z UI, unika circular import)
 
 # --- END OF FILE globals.py ---
 

@@ -17,11 +17,16 @@ try:
 except ImportError:
     HAS_TORCH = False
 import onnxruntime
-try:
-    import tensorflow
-    HAS_TENSORFLOW = True
-except ImportError:
-    HAS_TENSORFLOW = False
+# TensorFlow is only used to enable CUDA memory growth (limit_resources). On
+# macOS it does nothing useful, and a stray TF install next to protobuf>=5
+# prints "MessageFactory has no attribute GetPrototype" errors at import.
+HAS_TENSORFLOW = False
+if sys.platform != 'darwin':
+    try:
+        import tensorflow
+        HAS_TENSORFLOW = True
+    except ImportError:
+        pass
 
 import modules.globals
 import modules.metadata
@@ -51,7 +56,8 @@ def parse_args() -> None:
     program.add_argument('--nsfw-filter', help='filter the NSFW image or video', dest='nsfw_filter', action='store_true', default=False)
     program.add_argument('--map-faces', help='map source target faces', dest='map_faces', action='store_true', default=False)
     program.add_argument('--mouth-mask', help='mask the mouth region', dest='mouth_mask', action='store_true', default=False)
-    program.add_argument('--swapper-model', help='select face swapper model', dest='swapper_model', default='simswap', choices=['inswapper', 'hififace', 'simswap', 'hyperswap'])
+    program.add_argument('--swapper-model', help='select face swapper model', dest='swapper_model', default='simswap', choices=['inswapper', 'hififace', 'simswap', 'hyperswap', 'hyperswap-1b'])
+    program.add_argument('--live-enhancer', help='face enhancer model for live preview (file processing always uses gfpgan)', dest='live_enhancer_model', default='gpen256', choices=['gpen256', 'gfpgan'])
     program.add_argument('--video-encoder', help='adjust output video encoder', dest='video_encoder', default='libx264', choices=['libx264', 'libx265', 'libvpx-vp9'])
     program.add_argument('--video-quality', help='adjust output video quality', dest='video_quality', type=int, default=18, choices=range(52), metavar='[0-51]')
     program.add_argument('-l', '--lang', help='Ui language', default="en")
@@ -63,6 +69,14 @@ def parse_args() -> None:
     program.add_argument('--sharpness', help='sharpness enhancement factor for swapped face (0.0-1.0+)', dest='sharpness', type=float, default=0.15)
     program.add_argument('--chin-blend-weight', help='blend weight for custom chin/jawline mask enhancement (0.0-1.0)', dest='chin_blend_weight', type=float, default=0.5)
     program.add_argument('--max-memory', help='maximum amount of RAM in GB', dest='max_memory', type=int, default=suggest_max_memory())
+    # Dual session raises average FPS (14.2 -> 18.3-18.9 on M4 Pro) but mixing
+    # ~56 ms ANE frames with ~150 ms GPU frames makes frame pacing bursty:
+    # ANE results wait in the reorder buffer behind each GPU frame, then flush
+    # at once into the 2-slot display queue (drop-oldest) — visible stutter.
+    # Confirmed on a real camera, so it stays OPT-IN until pacing is fixed
+    # (TODO.md Faza 2.3/3.2).
+    program.add_argument('--dual-session', help='EXPERIMENTAL: second ONNX session on GPU for hyperswap live; higher avg FPS but bursty frame pacing', dest='dual_session', action='store_true', default=False)
+    program.add_argument('--no-dual-session', help=argparse.SUPPRESS, dest='dual_session', action='store_false')
     program.add_argument('--execution-provider', help='execution provider', dest='execution_provider', default=[suggest_default_execution_provider()], choices=suggest_execution_providers(), nargs='+')
     program.add_argument('--execution-threads', help='number of execution threads', dest='execution_threads', type=int, default=suggest_execution_threads())
     program.add_argument('-v', '--version', action='version', version=f'{modules.metadata.name} {modules.metadata.version}')
@@ -86,6 +100,7 @@ def parse_args() -> None:
     modules.globals.many_faces = args.many_faces
     modules.globals.mouth_mask = args.mouth_mask
     modules.globals.swapper_model = args.swapper_model
+    modules.globals.live_enhancer_model = args.live_enhancer_model
     modules.globals.nsfw_filter = args.nsfw_filter
     modules.globals.map_faces = args.map_faces
     modules.globals.video_encoder = args.video_encoder
@@ -97,6 +112,7 @@ def parse_args() -> None:
     modules.globals.interpolation_weight = args.interpolation_weight
     modules.globals.chin_blend_weight = args.chin_blend_weight
     modules.globals.sharpness = args.sharpness
+    modules.globals.dual_session = args.dual_session
     modules.globals.max_memory = args.max_memory
     modules.globals.execution_providers = decode_execution_providers(args.execution_provider)
     modules.globals.execution_threads = args.execution_threads
@@ -212,6 +228,46 @@ def pre_check() -> bool:
     return True
 
 
+def prepare_cuda() -> None:
+    """Make the CUDA execution provider actually start, or say why it cannot.
+
+    onnxruntime lists CUDAExecutionProvider even when its CUDA/cuDNN libraries
+    are missing, and then silently runs every model on the CPU. A one-node
+    session checks that the provider starts; if not, the libraries installed
+    from pip (onnxruntime-gpu[cuda,cudnn]) are loaded and it is checked again.
+    Per-model cuDNN conv failures are handled in modules/cuda_session.py."""
+    if 'CUDAExecutionProvider' not in modules.globals.execution_providers:
+        return
+    import importlib.util
+    from onnx import TensorProto, helper
+    value = helper.make_tensor_value_info('x', TensorProto.FLOAT, [1])
+    graph = helper.make_graph([helper.make_node('Identity', ['x'], ['y'])], 'probe',
+                              [value], [helper.make_tensor_value_info('y', TensorProto.FLOAT, [1])])
+    probe = helper.make_model(graph, opset_imports=[helper.make_opsetid('', 13)], ir_version=8).SerializeToString()
+
+    def cuda_starts() -> bool:
+        try:
+            session = onnxruntime.InferenceSession(probe, providers=['CUDAExecutionProvider', 'CPUExecutionProvider'])
+            return 'CUDAExecutionProvider' in session.get_providers()
+        except Exception:
+            return False
+
+    # System CUDA/cuDNN first; the pip libraries only when that does not work
+    # (preloading them can replace a working system cuDNN).
+    if cuda_starts():
+        return
+    if hasattr(onnxruntime, 'preload_dlls') and importlib.util.find_spec('nvidia') is not None:
+        try:
+            onnxruntime.preload_dlls()
+        except Exception:
+            pass
+        if cuda_starts():
+            return
+    update_status(f'CUDA execution provider failed to load (onnxruntime-gpu {onnxruntime.__version__}), '
+                  'models will run on the CPU. requirements.txt needs CUDA 13 (NVIDIA driver 580+, '
+                  'RTX 20xx/T4 or newer); for an older GPU or driver: pip install -r requirements-cuda12.txt')
+
+
 def update_status(message: str, scope: str = 'DLC.CORE') -> None:
     print(f'[{scope}] {message}')
     if not modules.globals.headless:
@@ -285,10 +341,9 @@ def start() -> None:
             update_status('Falling back to disk-based processing...')
 
         extraction_start = time.time()
-        if not modules.globals.map_faces:
-            create_temp(modules.globals.target_path)
-            update_status('Extracting frames...')
-            extract_frames(modules.globals.target_path)
+        create_temp(modules.globals.target_path)
+        update_status('Extracting frames...')
+        extract_frames(modules.globals.target_path)
         extraction_time = time.time() - extraction_start
 
         temp_frame_paths = get_temp_frame_paths(modules.globals.target_path)
@@ -347,6 +402,7 @@ def run() -> None:
     parse_args()
     if not pre_check():
         return
+    prepare_cuda()
     for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
         if not frame_processor.pre_check():
             return

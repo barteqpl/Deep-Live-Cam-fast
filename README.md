@@ -1,4 +1,4 @@
-<h1 align="center">Deep-Live-Cam-fast 1.0.4</h1>
+<h1 align="center">Deep-Live-Cam-fast 1.1.0</h1>
 
 <p align="center">
   Real-time face swap and video deepfake with a single click and only a single image.
@@ -14,8 +14,102 @@
 
 ## Fast edition — what's different in this fork
 
-This fork optimizes the **live webcam pipeline for Apple Silicon** (developed
-and measured on an M4 Pro). Version 1.0.4 highlights:
+This fork optimizes the **live webcam pipeline for Apple Silicon**. Version 1.1.0
+was developed and measured on an **Apple M4 Pro (48 GB), macOS 26,
+onnxruntime 1.27 (CoreML EP), Python 3.11**.
+
+### Version 1.1.0
+
+**HyperSwap 1b live: 18.5 → 47.6 FPS (+157%)** in the headless live-pipeline
+benchmark (`benchmarks/bench_live.py`, 960x540, 120 frames), against 1.0.4
+on the same machine. In a real session the preview runs at the camera's 30 FPS
+cap.
+
+| Suite (bench_live, 960x540) | 1.0.4 | 1.1.0 | Change |
+|---|---|---|---|
+| HyperSwap 1b, pipelined pool (live default) | 18.54 FPS | 47.59 FPS | +157% |
+| HyperSwap 1b, serial | 16.11 FPS | 36.72 FPS | +128% |
+| SimSwap 256 (default model) | 34.63 FPS | 34.94 FPS | +0.9% (unchanged) |
+
+How it was measured: 1.0.4 and 1.1.0 are separate checkouts, run interleaved
+(ABBA order, 6 pairs per suite, each run a fresh process, one warm-up run per
+side). The table shows medians. Frame-time spread (p95/p50) of the pool went
+from 1.12 to 1.10. The swapped frame differs from 1.0.4 only by fp16 rounding
+(PSNR 75.5 dB). The numbers are for this machine only; other Macs will differ.
+
+What changed:
+
+- **The whole HyperSwap graph now runs inside CoreML.** HyperSwap's AdaIN
+  blocks use `Expand(style, Shape(x))` before a broadcasting `Mul`/`Add`.
+  The CoreML EP cannot run an `Expand` with a runtime shape, so 42 nodes fell
+  back to the CPU, and the graph was split into 2 partitions with copies
+  between them. A new load-time pass (`modules/onnx_optimize.py`,
+  `_drop_broadcast_expand`) removes those no-op `Expand` nodes, which leaves
+  one partition. Raw inference: 32.2 → 18.9 ms. The rewritten model is cached
+  as `<model>_coreml.onnx` (written atomically).
+- **HyperSwap runs on the GPU instead of the Neural Engine** (live pool and
+  serial path). After the change above, the GPU is the faster unit in the live
+  pipeline. `--dual-session` still adds a second session, which is now the ANE
+  one (opt-in, off by default).
+- **Paced output (jitter buffer).** Frames from the pipelined pool finish
+  unevenly, because a detection frame takes longer than a tracked frame.
+  `modules/pacing.py` emits them on a steady cadence from its own thread, at
+  most 3 frames deep. This adds a few ms of latency and costs no throughput.
+  After a pause in the stream the cadence estimate restarts instead of
+  drifting.
+- **Fixed: the app froze when switching the model during Live.** Worker
+  threads called Tk (status label, `ROOT.after`, `StringVar.get`) while the
+  main thread waited for the model lock. Workers now only enqueue, and the Tk
+  main thread applies the updates.
+- **Quiet console on macOS.** At startup the console no longer shows:
+  - the five `GetPrototype` protobuf errors (TensorFlow is no longer imported at
+    startup on macOS; it only set CUDA memory growth);
+  - OpenCV `out device of bound` and Orbbec SDK / OBSENSOR camera-probe noise
+    (camera probing and capture use AVFoundation only);
+  - insightface's per-model prints.
+- **Safer model downloads.** TLS is verified with the certifi CA bundle
+  (before, certificate checks were turned off on macOS). Downloads go to `<file>.part`
+  and are renamed only when complete, so an interrupted download no longer
+  leaves a broken model.
+- **Fixes ported from upstream Deep-Live-Cam:**
+  - face-cluster count bounded by the available embeddings, and empty
+    clusters skipped (map faces);
+  - video frame seek clamped to the clip length;
+  - fps fallback when ffprobe fails;
+  - the face analyser is published only after it is fully prepared;
+  - Live picks up a new source image without a restart, and an unreadable
+    source no longer crashes the processing thread;
+  - WebP accepted as image input;
+  - map faces on a video works again when Start is pressed a second time
+    (frames are extracted again instead of reading an emptied temp folder).
+- **Dependency updates with security fixes:** Pillow 11.1.0 -> 13.0.0 and
+  onnx 1.18.0 -> 1.22.0 (both had published CVEs). The graph pass gives
+  byte-identical models with the new onnx.
+- The window title and `--version` show this fork's own name and version
+  (`Deep-Live-Cam-fast 1.1.0`).
+- **CUDA: models no longer fall back to the CPU silently.** With some cuDNN
+  builds (seen: cuDNN 9.27, which `import torch` loads, on a Tesla T4) the
+  default exhaustive conv-algorithm search finds no engine for some layers,
+  and onnxruntime quietly moved the face recognizer and SimSwap to the CPU
+  (recognizer ~200 ms, SimSwap ~610 ms per run). Each CUDA session now runs
+  one test inference at load and, if needed, switches to another conv search
+  and stays on the GPU (recognizer 17 ms, SimSwap 64 ms). Headless video swap
+  on a Kaggle T4 (84 frames, 960x540, inswapper/SimSwap/HyperSwap): 0.4-0.8
+  frames/s before, 3.4-4.9 with the fix in Kaggle's own environment, and
+  7.3-8.2 after a clean `pip install -r requirements.txt` or
+  `requirements-cuda12.txt` (torch and onnxruntime then share one cuDNN).
+- **CUDA: current onnxruntime, older GPUs still supported.**
+  `requirements.txt` now installs `onnxruntime-gpu` 1.32 (CUDA 13, driver
+  580+, RTX 20xx/T4 or newer) with CUDA and cuDNN from pip. Older GPUs and
+  drivers use `requirements-cuda12.txt` (1.26, CUDA 12). At startup the app
+  loads the pip CUDA libraries and checks that the CUDA provider really
+  starts; if not, it prints the reason and the file to install.
+- **CUDA / Linux / Windows:** the pipelined pool and the graph pass are
+  CoreML-only. On other execution providers, Live keeps the serial path with
+  the user's providers. (Before, the pool could start CoreML sessions on a CUDA
+  machine and silently run on the CPU.)
+
+Version 1.0.4:
 
 - **Cleaner blending** — the paste-back mask is a narrow, strongly-feathered
   core-face ellipse that excludes the ears (no more ghost "ear on ear" when
@@ -274,12 +368,18 @@ Choose the acceleration provider matching your hardware:
 
 #### 🟢 Nvidia — CUDA Acceleration
 
-1.  Install [CUDA Toolkit 12.x](https://developer.nvidia.com/cuda-toolkit) and [cuDNN v8.9+](https://developer.nvidia.com/cudnn).
-2.  Install CUDA-accelerated ONNX runtime:
+1.  `pip install -r requirements.txt` installs `onnxruntime-gpu` 1.32 with
+    CUDA 13 and cuDNN 9 from pip, so no CUDA Toolkit install is needed. It
+    needs NVIDIA driver 580+ and a Turing (RTX 20xx, T4) or newer GPU.
+2.  Older GPU (GTX 9xx/10xx, Volta) or driver below 580: install the CUDA 12
+    build instead (`onnxruntime-gpu` 1.26, the last one built for CUDA 12):
     ```bash
-    pip uninstall onnxruntime onnxruntime-gpu
-    pip install onnxruntime-gpu==1.23.2
+    pip uninstall -y onnxruntime-gpu
+    pip install -r requirements-cuda12.txt
     ```
+    At startup the app loads the pip CUDA libraries and checks that the CUDA
+    provider really starts. If it does not, it says why and which file to
+    install, instead of silently running on the CPU.
 3.  Run the application:
     ```bash
     python run.py --execution-provider cuda

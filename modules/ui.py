@@ -14,6 +14,7 @@ import modules.metadata
 from modules.face_analyser import (
     get_one_face,
     detect_one_face_fast,
+    ensure_landmarks,
     get_many_faces,
     get_unique_faces_from_target_image,
     get_unique_faces_from_target_video,
@@ -95,6 +96,7 @@ def init(start: Callable[[], None], destroy: Callable[[], None], lang: str) -> c
     lang_manager = LanguageManager(lang)
     _ = lang_manager._
     ROOT = create_root(start, destroy)
+    ROOT.after(100, _drain_status_queue)
     PREVIEW = create_preview(ROOT)
 
     return ROOT
@@ -172,7 +174,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
     root = ctk.CTk()
     root.minsize(ROOT_WIDTH, ROOT_HEIGHT)
     root.title(
-        f"{modules.metadata.name} {modules.metadata.version} {modules.metadata.edition}"
+        f"{modules.metadata.name} {modules.metadata.version}"
     )
     root.configure()
     root.protocol("WM_DELETE_WINDOW", lambda: destroy())
@@ -311,36 +313,37 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
     poisson_blend_switch.place(relx=0.1, rely=0.55)
 
     # --- Model Selection ---
-    def safe_update_status(text: str) -> None:
-        if threading.current_thread() is threading.main_thread():
-            update_status(text)
-        else:
-            ROOT.after(0, lambda: update_status(text))
 
     def destroy_and_reload_model(new_model: str, restart_live: bool = False):
-        safe_update_status("Destroying model session...")
+        update_status("Destroying model session...")
+        # Stop swapper pool if active
+        pool_ref = modules.globals.swapper_pool
+        if pool_ref is not None:
+            pool_ref.stop()
+            modules.globals.swapper_pool = None
         import modules.processors.frame.face_swapper as face_swapper
         face_swapper.clear_face_swapper()
 
-        safe_update_status(f"Loading model {new_model}...")
+        update_status(f"Loading model {new_model}...")
+
+        # Resolve the camera here, on the main thread: StringVar.get() is a Tcl
+        # call and must not run in load_task.
+        cam_idx = None
+        if restart_live:
+            cam_name = CAMERA_VARIABLE.get() if CAMERA_VARIABLE else None
+            if CAMERA_NAMES and cam_name and cam_name in CAMERA_NAMES and cam_name != "No cameras found":
+                cam_idx = CAMERA_INDICES[CAMERA_NAMES.index(cam_name)]
 
         def load_task():
             try:
                 if face_swapper.pre_check() and face_swapper.pre_start():
-                    safe_update_status(f"Model {new_model} loaded successfully.")
-                    if restart_live:
-                        try:
-                            global CAMERA_VARIABLE, CAMERA_INDICES, CAMERA_NAMES
-                            cam_name = CAMERA_VARIABLE.get() if CAMERA_VARIABLE else None
-                            cam_idx = CAMERA_INDICES[CAMERA_NAMES.index(cam_name)] if CAMERA_NAMES and cam_name and cam_name != "No cameras found" else None
-                            if cam_idx is not None:
-                                ROOT.after(100, lambda: webcam_preview(ROOT, cam_idx))
-                        except Exception as e:
-                            safe_update_status(f"Error restarting live preview: {e}")
+                    update_status(f"Model {new_model} loaded successfully.")
+                    if cam_idx is not None:
+                        call_on_main(lambda: webcam_preview(ROOT, cam_idx))
                 else:
-                    safe_update_status(f"Failed to load model {new_model}.")
+                    update_status(f"Failed to load model {new_model}.")
             except Exception as e:
-                safe_update_status(f"Error loading model: {e}")
+                update_status(f"Error loading model: {e}")
 
         threading.Thread(target=load_task, daemon=True).start()
 
@@ -350,7 +353,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
         save_switch_states()
 
         if WEBCAM_STOP_EVENT is not None:
-            safe_update_status("Stopping live preview...")
+            update_status("Stopping live preview...")
             WEBCAM_STOP_EVENT.set()
             ROOT.after(500, lambda: destroy_and_reload_model(new_model, restart_live=True))
         else:
@@ -363,7 +366,7 @@ def create_root(start: Callable[[], None], destroy: Callable[[], None]) -> ctk.C
     model_optionmenu = ctk.CTkOptionMenu(
         root,
         variable=model_variable,
-        values=["inswapper", "hififace", "simswap", "hyperswap"],
+        values=["inswapper", "hififace", "simswap", "hyperswap", "hyperswap-1b"],
         command=on_model_change,
     )
     model_optionmenu.place(relx=0.74, rely=0.545, relwidth=0.21, relheight=0.04)
@@ -741,8 +744,32 @@ def create_preview(parent: ctk.CTkToplevel) -> ctk.CTkToplevel:
 
 
 def update_status(text: str) -> None:
+    # Tk only from the main thread: a worker calling configure()/update() while
+    # holding the face swapper lock deadlocked the UI on model switch. Even
+    # ROOT.after() is a Tcl call, so workers only enqueue.
+    if threading.current_thread() is not threading.main_thread():
+        call_on_main(lambda: status_label.configure(text=_(text)))
+        return
     status_label.configure(text=_(text))
     ROOT.update()
+
+
+_MAIN_CALLS: "queue.SimpleQueue[Callable[[], None]]" = queue.SimpleQueue()
+
+
+def call_on_main(fn: Callable[[], None]) -> None:
+    """Run fn on the Tk main thread. Safe from any thread (no Tcl call here)."""
+    _MAIN_CALLS.put(fn)
+
+
+def _drain_status_queue() -> None:
+    """Main-thread poller (100 ms) for work posted by worker threads.
+
+    Reschedules first and runs each call as its own Tk event, so a call that
+    blocks (webcam_preview runs a ROOT.update() loop) does not stop the poller."""
+    ROOT.after(100, _drain_status_queue)
+    while not _MAIN_CALLS.empty():
+        ROOT.after(0, _MAIN_CALLS.get_nowait())
 
 
 def update_pop_status(text: str) -> None:
@@ -940,14 +967,20 @@ def update_preview(frame_number: int = 0) -> None:
     if modules.globals.source_path and modules.globals.target_path:
         update_status("Processing...")
         temp_frame = get_video_frame(modules.globals.target_path, frame_number)
+        if temp_frame is None:
+            update_status("Cannot read the target.")
+            return
         if modules.globals.nsfw_filter and check_and_ignore_nsfw(temp_frame):
             return
+        source_img = cv2.imread(modules.globals.source_path)
+        if source_img is None:
+            update_status("Cannot read the source image.")
+            return
+        source_face = get_one_face(source_img)
         for frame_processor in get_frame_processors_modules(
                 modules.globals.frame_processors
         ):
-            temp_frame = frame_processor.process_frame(
-                get_one_face(cv2.imread(modules.globals.source_path)), temp_frame
-            )
+            temp_frame = frame_processor.process_frame(source_face, temp_frame)
         image = Image.fromarray(gpu_cvt_color(temp_frame, cv2.COLOR_BGR2RGB))
         image = ImageOps.contain(
             image, (PREVIEW_MAX_WIDTH, PREVIEW_MAX_HEIGHT), Image.LANCZOS
@@ -1020,20 +1053,17 @@ def get_available_cameras():
         camera_names = []
 
         if platform.system() == "Darwin":  # macOS specific handling
-            # Try to open the default FaceTime camera first
-            cap = cv2.VideoCapture(0)
-            if cap.isOpened():
-                camera_indices.append(0)
-                camera_names.append("FaceTime Camera")
+            # AVFoundation only: CAP_ANY falls through to the OBSENSOR (Orbbec
+            # SDK) backend on a failed index and floods the console. AVFoundation
+            # indices are contiguous, so stop at the first one that fails.
+            for i in range(4):
+                cap = cv2.VideoCapture(i, cv2.CAP_AVFOUNDATION)
+                opened = cap.isOpened()
                 cap.release()
-
-            # On macOS, additional cameras typically use indices 1 and 2
-            for i in [1, 2]:
-                cap = cv2.VideoCapture(i)
-                if cap.isOpened():
-                    camera_indices.append(i)
-                    camera_names.append(f"Camera {i}")
-                    cap.release()
+                if not opened:
+                    break
+                camera_indices.append(i)
+                camera_names.append("FaceTime Camera" if i == 0 else f"Camera {i}")
         else:
             # Linux camera detection - test first 10 indices
             for i in range(10):
@@ -1083,9 +1113,22 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event):
     when the output queue is full so the UI always gets the latest result.
 
     Uses DETECT_EVERY_N to skip expensive face detection on intermediate
-    frames, reusing cached face positions instead."""
+    frames, reusing cached face positions instead.
+
+    When hyperswap is active (no map_faces, no many_faces) the swapper runs
+    through SwapperPool (submit/collect pipeline) so that inference overlaps
+    with detection/post-processing of the next frame — the main FPS gain
+    expected from the dual-session pipeline (Faza 1, TODO.md).
+    """
     frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
+    # Find the face_swapper module for apply_post_processing.
+    fs_mod = next((fp for fp in frame_processors
+                   if fp.NAME == "DLC.FACE-SWAPPER"), None)
+    # Find face_enhancer module for drain-time enhancement.
+    enh_mod = next((fp for fp in frame_processors
+                    if fp.NAME == "DLC.FACE-ENHANCER"), None)
     source_image = None
+    source_image_path = None
     prev_time = time.time()
     fps_update_interval = 0.5
     frame_count = 0
@@ -1094,8 +1137,100 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event):
     proc_frame_index = 0
     cached_target_face = None  # cached single-face result
     cached_many_faces = None   # cached many-faces result
+    pool = None
+
+    def _use_pool() -> bool:
+        """Pool for the hyperswap single-face fast path, ON BY DEFAULT (Faza 3.2).
+
+        After moving all per-frame CPU work off the worker (GIL relief), the
+        single-session pool (GPU) overlaps inference with detection and
+        finalization; PacedEmitter evens out the frame cadence. --dual-session
+        adds a second session on the ANE (opt-in, TODO.md 2.3). poisson_blend is
+        excluded because the pool path carries no pre-swap full frame for it."""
+        m = modules.globals.swapper_model
+        # The pool builds CoreML sessions; on CUDA/CPU the serial path keeps
+        # the user's execution providers.
+        return ("CoreMLExecutionProvider" in modules.globals.execution_providers
+                and m.startswith("hyperswap")
+                and not modules.globals.map_faces
+                and not modules.globals.many_faces
+                and not modules.globals.poisson_blend)
+
+    def _ensure_pool():
+        nonlocal pool
+        if pool is not None:
+            return
+        from modules.swapper_pool import SwapperPool
+        from modules.processors.frame.face_swapper import get_model_name, models_dir
+        model_path = os.path.join(models_dir, get_model_name())
+        pool = SwapperPool(
+            model_path,
+            use_gpu_session=modules.globals.dual_session,
+            max_in_flight=3,
+        )
+        pool.start()
+        modules.globals.swapper_pool = pool
+
+    def _push_processed(frame):
+        """Put frame into processed_queue with drop-oldest semantics."""
+        nonlocal frame_count, fps, prev_time
+        current_time = time.time()
+        frame_count += 1
+        if current_time - prev_time >= fps_update_interval:
+            fps = frame_count / (current_time - prev_time)
+            frame_count = 0
+            prev_time = current_time
+
+        if modules.globals.show_fps:
+            cv2.putText(
+                frame,
+                f"FPS: {fps:.1f}",
+                (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1,
+                (0, 255, 0),
+                2,
+            )
+        try:
+            processed_queue.put_nowait(frame)
+        except queue.Full:
+            try:
+                processed_queue.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                processed_queue.put_nowait(frame)
+            except queue.Full:
+                pass
+
+    # Pool results are emitted on a steady cadence by their own thread
+    # (modules/pacing.py), so detect frames do not show up as stutter.
+    from modules.pacing import PacedEmitter
+    pacer = PacedEmitter(_push_processed)
 
     while not stop_event.is_set():
+        # --- 1. DRAIN — collect finished pool jobs (MAIN-thread finalization) ---
+        if pool is not None:
+            for res in pool.collect_ready():
+                out_frame = res.frame
+                # Finalize: denorm + paste-back + mouth mask + opacity (the CPU
+                # work the worker no longer does — Faza 3.2 GIL relief).
+                if not res.passthrough and res.pred_img is not None and fs_mod is not None:
+                    out_frame = fs_mod.finalize_swap(
+                        res.swapper, res.target_face, out_frame,
+                        res.pred_img, res.pred_mask, res.aimg, res.M)
+                # Run enhancer after swap, on the collected frame
+                face = res.target_face
+                if (face is not None and enh_mod is not None
+                        and modules.globals.fp_ui.get("face_enhancer", False)):
+                    out_frame = enh_mod.process_frame(None, out_frame, detected_faces=[face])
+                # Post-processing (sharpening, interpolation)
+                if fs_mod is not None:
+                    bboxes = [res.bbox] if res.bbox is not None else []
+                    out_frame = fs_mod.apply_post_processing(out_frame, bboxes)
+                pacer.push(out_frame)
+
+        # --- 2. CAPTURE ---
         try:
             frame = capture_queue.get(timeout=0.05)
         except queue.Empty:
@@ -1103,29 +1238,32 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event):
 
         temp_frame = frame.copy()
         proc_frame_index += 1
-        # Run full face detection only every Nth frame; use tracker on others
-        DETECT_EVERY_N = 3
-        run_detection = (proc_frame_index % DETECT_EVERY_N == 1) or (cached_target_face is None and cached_many_faces is None)
+        run_detection = (proc_frame_index % DETECT_EVERY_N == 1) or \
+            (cached_target_face is None and cached_many_faces is None)
 
         if modules.globals.live_mirror:
             temp_frame = gpu_flip(temp_frame, 1)
 
+        # --- 3. DETECTION / TRACKING (shared, always sequential) ---
+        have_targets = False
         if not modules.globals.map_faces:
-            if source_image is None and modules.globals.source_path:
-                source_image = get_one_face(cv2.imread(modules.globals.source_path))
+            # Re-read when the user picks another source during Live (upstream fix);
+            # an unreadable file gives no source face instead of an exception.
+            if modules.globals.source_path != source_image_path:
+                source_image_path = modules.globals.source_path
+                img = cv2.imread(source_image_path) if source_image_path else None
+                source_image = get_one_face(img) if img is not None else None
 
-            # Update face detection cache using FaceTracker
-            if run_detection or (cached_target_face is None and cached_many_faces is None):
+            if run_detection:
                 if modules.globals.many_faces:
                     raw_faces = get_many_faces(temp_frame) or []
                     cached_many_faces = tracker.update(temp_frame, raw_faces)
                     cached_target_face = None
                 else:
-                    # Detection-only fast path: the swap needs the target's
-                    # bbox+kps only; the ArcFace recognition embedding computed
-                    # by get_one_face() is never used for the live target.
                     raw_face = detect_one_face_fast(temp_frame)
                     raw_faces = [raw_face] if raw_face is not None else []
+                    if modules.globals.mouth_mask and raw_faces:
+                        ensure_landmarks(temp_frame, raw_faces)
                     tracked_faces = tracker.update(temp_frame, raw_faces)
                     cached_target_face = tracked_faces[0] if tracked_faces else None
                     cached_many_faces = None
@@ -1138,74 +1276,76 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event):
                     cached_target_face = tracked_faces[0] if tracked_faces else None
                     cached_many_faces = None
 
-            for frame_processor in frame_processors:
-                if frame_processor.NAME == "DLC.FACE-ENHANCER":
-                    if modules.globals.fp_ui["face_enhancer"]:
-                        detected_faces = (
-                            cached_many_faces if modules.globals.many_faces
-                            else ([cached_target_face] if cached_target_face is not None else [])
-                        )
-                        temp_frame = frame_processor.process_frame(None, temp_frame, detected_faces=detected_faces)
-                elif frame_processor.NAME == "DLC.FACE-SWAPPER":
-                    # Use cached face positions to skip redundant detection
-                    swapped_bboxes = []
-                    if modules.globals.many_faces and cached_many_faces:
-                        for t_face in cached_many_faces:
-                            temp_frame = frame_processor.swap_face(source_image, t_face, temp_frame)
-                            if hasattr(t_face, 'bbox') and t_face.bbox is not None:
-                                swapped_bboxes.append(t_face.bbox.astype(int))
-                    elif cached_target_face is not None:
-                        temp_frame = frame_processor.swap_face(source_image, cached_target_face, temp_frame)
-                        if hasattr(cached_target_face, 'bbox') and cached_target_face.bbox is not None:
-                            swapped_bboxes.append(cached_target_face.bbox.astype(int))
-                    # Apply post-processing (sharpening, interpolation)
-                    temp_frame = frame_processor.apply_post_processing(temp_frame, swapped_bboxes)
-                else:
-                    temp_frame = frame_processor.process_frame(source_image, temp_frame)
+            if cached_target_face is not None or cached_many_faces:
+                have_targets = True
+
+        # --- 4. SWAP (pool vs legacy) ---
+        use_pool = _use_pool()
+        if use_pool:
+            _ensure_pool()
+            if (have_targets and not modules.globals.many_faces
+                    and cached_target_face is not None and source_image is not None):
+                # prepare (align + latent) runs on THIS thread; the worker runs
+                # infer() only. If the pool is full the frame is silently dropped
+                # (the caller drains on the next loop iteration).
+                ref = pool.reference_swapper
+                blob, latent, aimg, M = ref.prepare(temp_frame, cached_target_face, source_image)
+                pool.try_submit(temp_frame, cached_target_face, blob, latent, aimg, M)
+            else:
+                # No face or many_faces — passthrough to maintain ordering
+                pool.submit_passthrough(temp_frame, bbox=None, face=cached_target_face)
         else:
-            modules.globals.target_path = None
-            for frame_processor in frame_processors:
-                if frame_processor.NAME == "DLC.FACE-ENHANCER":
-                    if modules.globals.fp_ui["face_enhancer"]:
-                        detected_faces = (
-                            cached_many_faces if modules.globals.many_faces
-                            else ([cached_target_face] if cached_target_face is not None else [])
-                        )
-                        temp_frame = frame_processor.process_frame_v2(temp_frame, detected_faces=detected_faces)
-                else:
-                    temp_frame = frame_processor.process_frame_v2(temp_frame)
+            # --- Legacy path (no pool) ---
+            if modules.globals.map_faces:
+                modules.globals.target_path = None
+                for frame_processor in frame_processors:
+                    if frame_processor.NAME == "DLC.FACE-ENHANCER":
+                        if modules.globals.fp_ui.get("face_enhancer", False):
+                            detected_faces = (
+                                cached_many_faces if modules.globals.many_faces
+                                else ([cached_target_face] if cached_target_face is not None else [])
+                            )
+                            temp_frame = frame_processor.process_frame_v2(temp_frame, detected_faces=detected_faces)
+                    else:
+                        temp_frame = frame_processor.process_frame_v2(temp_frame)
+            else:
+                for frame_processor in frame_processors:
+                    if frame_processor.NAME == "DLC.FACE-ENHANCER":
+                        if modules.globals.fp_ui.get("face_enhancer", False):
+                            detected_faces = (
+                                cached_many_faces if modules.globals.many_faces
+                                else ([cached_target_face] if cached_target_face is not None else [])
+                            )
+                            temp_frame = frame_processor.process_frame(None, temp_frame, detected_faces=detected_faces)
+                    elif frame_processor.NAME == "DLC.FACE-SWAPPER":
+                        swapped_bboxes = []
+                        if modules.globals.many_faces and cached_many_faces:
+                            for t_face in cached_many_faces:
+                                temp_frame = frame_processor.swap_face(source_image, t_face, temp_frame)
+                                if hasattr(t_face, 'bbox') and t_face.bbox is not None:
+                                    swapped_bboxes.append(t_face.bbox.astype(int))
+                        elif cached_target_face is not None:
+                            temp_frame = frame_processor.swap_face(source_image, cached_target_face, temp_frame)
+                            if hasattr(cached_target_face, 'bbox') and cached_target_face.bbox is not None:
+                                swapped_bboxes.append(cached_target_face.bbox.astype(int))
+                        temp_frame = frame_processor.apply_post_processing(temp_frame, swapped_bboxes)
+                    else:
+                        temp_frame = frame_processor.process_frame(source_image, temp_frame)
 
-        # Calculate and display FPS
-        current_time = time.time()
-        frame_count += 1
-        if current_time - prev_time >= fps_update_interval:
-            fps = frame_count / (current_time - prev_time)
-            frame_count = 0
-            prev_time = current_time
+            # Once a pool exists, its frames may still be held in the pacer:
+            # emit through it too, so output stays ordered and single-threaded.
+            if pool is not None:
+                pacer.push(temp_frame)
+            else:
+                _push_processed(temp_frame)
 
-        if modules.globals.show_fps:
-            cv2.putText(
-                temp_frame,
-                f"FPS: {fps:.1f}",
-                (10, 30),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                1,
-                (0, 255, 0),
-                2,
-            )
-
-        # Put processed frame into output queue, dropping old frames if full
-        try:
-            processed_queue.put_nowait(temp_frame)
-        except queue.Full:
-            try:
-                processed_queue.get_nowait()
-            except queue.Empty:
-                pass
-            try:
-                processed_queue.put_nowait(temp_frame)
-            except queue.Full:
-                pass
+    pacer.close(flush=False)
+    # Stop our own pool too: Live may have been stopped while _ensure_pool was
+    # still compiling, after create_webcam_preview stopped waiting for us.
+    if pool is not None:
+        pool.stop()
+        if modules.globals.swapper_pool is pool:
+            modules.globals.swapper_pool = None
 
 
 def create_webcam_preview(camera_index: int):
@@ -1287,6 +1427,11 @@ def create_webcam_preview(camera_index: int):
     WEBCAM_STOP_EVENT = None
     cap_thread.join(timeout=2.0)
     proc_thread.join(timeout=2.0)
+    # Stop the swapper pool if active
+    pool_ref = modules.globals.swapper_pool
+    if pool_ref is not None:
+        pool_ref.stop()
+        modules.globals.swapper_pool = None
     cap.release()
     if streamer is not None:
         streamer.stop()

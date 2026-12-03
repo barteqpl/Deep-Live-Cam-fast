@@ -31,6 +31,7 @@ is paid only once per model.
 
 import os
 import platform
+import threading
 
 import numpy as np
 
@@ -82,6 +83,12 @@ def optimize_for_coreml(model_path: str, input_shape: tuple = None) -> str:
     if _rewrite_scalar_gather(model):
         changed = True
 
+    # CoreML EP rejects Expand with a runtime shape; in AdaIN-style blocks
+    # (hyperswap) Expand(style, Shape(x)) only feeds a broadcasting Mul/Add,
+    # so it is a no-op that pushes 42 nodes to the CPU. Drop it.
+    if _drop_broadcast_expand(model):
+        changed = True
+
     if not changed:
         return model_path
 
@@ -90,8 +97,79 @@ def optimize_for_coreml(model_path: str, input_shape: tuple = None) -> str:
     # had a (512, 512) matrix as its last initializer, keep it last.
     _preserve_emap_position(model, numpy_helper)
 
-    onnx.save(model, optimized_path)
+    # Write then rename: a concurrent loader or an interrupted save never sees
+    # a half-written cache file.
+    tmp = f"{optimized_path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    onnx.save(model, tmp)
+    os.replace(tmp, optimized_path)
     return optimized_path
+
+
+# ---------------------------------------------------------------------------
+# Pass: drop Expand(x, Shape(y)) that only feeds broadcasting elementwise ops
+# ---------------------------------------------------------------------------
+
+_BROADCAST_OPS = {"Mul", "Add", "Sub", "Div"}
+
+
+def _drop_broadcast_expand(model) -> bool:
+    """Remove Expand nodes whose result is re-broadcast anyway.
+
+    Pattern: ``e = Expand(x, Shape(y))`` where every consumer of ``e`` is a
+    broadcasting elementwise op whose other operand is ``y`` itself or the
+    output of an elementwise op that takes ``y``. The consumer then
+    broadcasts ``x`` to ``y``'s shape on its own, so feeding ``x`` directly
+    is exact.
+    """
+    g = model.graph
+    producer = {o: n for n in g.node for o in n.output}
+    consumers = {}
+    for n in g.node:
+        for i in n.input:
+            consumers.setdefault(i, []).append(n)
+
+    def shaped_like(t, y):
+        if t == y:
+            return True
+        p = producer.get(t)
+        return p is not None and p.op_type in _BROADCAST_OPS and y in p.input
+
+    outs = {o.name for o in g.output}
+    drop = []
+    for n in g.node:
+        if n.op_type != "Expand" or len(n.input) != 2:
+            continue
+        shp = producer.get(n.input[1])
+        # Shape(start/end) would yield a partial shape: not a pure broadcast.
+        if shp is None or shp.op_type != "Shape" or len(shp.input) != 1 or shp.attribute:
+            continue
+        y = shp.input[0]
+        e = n.output[0]
+        users = consumers.get(e, [])
+        if not users or e in outs:
+            continue
+        others = [[i for i in u.input if i != e] for u in users]
+        if all(u.op_type in _BROADCAST_OPS and len(o) == 1 and shaped_like(o[0], y)
+               for u, o in zip(users, others)):
+            drop.append((n, shp, users))
+
+    if not drop:
+        return False
+    dead = set()
+    for n, shp, users in drop:
+        for u in users:
+            for k, i in enumerate(u.input):
+                if i == n.output[0]:
+                    u.input[k] = n.input[0]
+        dead.add(id(n))
+    still_used = {i for n in g.node if id(n) not in dead for i in n.input}
+    for n, shp, _ in drop:
+        if shp.output[0] not in still_used:
+            dead.add(id(shp))
+    keep = [n for n in g.node if id(n) not in dead]
+    del g.node[:]
+    g.node.extend(keep)
+    return True
 
 
 # ---------------------------------------------------------------------------

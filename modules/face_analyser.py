@@ -1,3 +1,5 @@
+import contextlib
+import io
 import os
 import shutil
 from typing import Any
@@ -30,13 +32,23 @@ def get_face_analyser() -> Any:
                     build_provider_config,
                 )
                 providers = build_provider_config()
-                FACE_ANALYSER = insightface.app.FaceAnalysis(
-                    name='buffalo_l',
-                    providers=providers,
-                    allowed_modules=['detection', 'recognition', 'landmark_2d_106']
-                )
-                FACE_ANALYSER.prepare(ctx_id=0, det_size=DET_SIZE)
-                _optimize_det_model(FACE_ANALYSER, providers)
+                # insightface prints one diagnostic line per model file
+                # ("Applied providers", "find model", "model ignore", ...).
+                with contextlib.redirect_stdout(io.StringIO()):
+                    analyser = insightface.app.FaceAnalysis(
+                        name='buffalo_l',
+                        providers=providers,
+                        allowed_modules=['detection', 'recognition', 'landmark_2d_106']
+                    )
+                    analyser.prepare(ctx_id=0, det_size=DET_SIZE)
+                _optimize_det_model(analyser, providers)
+                from modules.cuda_session import ensure_cuda
+                for model in analyser.models.values():
+                    ensure_cuda(model, providers)
+                # Publish only when fully built: a thread passing the unlocked
+                # check above must never see an unprepared analyser
+                # (upstream 5b2caad).
+                FACE_ANALYSER = analyser
     return FACE_ANALYSER
 
 
@@ -211,7 +223,11 @@ def ensure_landmarks(frame: Frame, faces: Any) -> None:
         # so getattr(..., None) is the safe presence check.
         if getattr(face, "landmark_2d_106", None) is None:
             try:
-                lmk_model.get(frame, face)
+                if _is_dml():
+                    with modules.globals.dml_lock:
+                        lmk_model.get(frame, face)
+                else:
+                    lmk_model.get(frame, face)
             except Exception as e:  # pragma: no cover - never break the swap
                 print(f"Error computing 2d106 landmarks: {e}")
 
@@ -277,6 +293,12 @@ class FaceTracker:
                 
                 face.kps = new_kps
                 face.bbox = new_bbox
+                # Keep 106-point landmarks (used by mouth masking) roughly
+                # aligned between detection frames — a rigid shift by the
+                # mean optical-flow displacement is enough for 2-3 frames.
+                lmk = getattr(face, "landmark_2d_106", None)
+                if lmk is not None:
+                    face.landmark_2d_106 = lmk + mean_displacement
                 next_tracked_faces.append(face)
             else:
                 # Tracking lost for this face, drop it
@@ -405,6 +427,9 @@ def default_target_face():
                 best_face = frame['faces'][0]
                 best_frame = frame
                 break
+
+        if best_face is None:
+            continue  # No faces detected in this cluster — skip
 
         for frame in map['target_faces_in_frame']:
             for face in frame['faces']:
