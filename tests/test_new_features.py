@@ -85,12 +85,13 @@ class TestNewFeatures(unittest.TestCase):
         self.assertTrue(os.path.exists("switch_states.json"))
         with open("switch_states.json", "r") as f:
             data = json.load(f)
-        self.assertEqual(data.get("swapper_model"), "simswap")
+        # The model choice applies to the current session only (since Fast
+        # 1.0.2): it is neither saved nor restored from switch_states.json.
+        self.assertNotIn("swapper_model", data)
 
-        # Reset globals and load states
         modules.globals.swapper_model = "inswapper"
         ui.load_switch_states()
-        self.assertEqual(modules.globals.swapper_model, "simswap")
+        self.assertEqual(modules.globals.swapper_model, "inswapper")
 
     @patch("subprocess.Popen")
     def test_udp_streamer(self, mock_popen):
