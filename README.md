@@ -79,7 +79,14 @@ What changed:
   - the face analyser is published only after it is fully prepared;
   - Live picks up a new source image without a restart, and an unreadable
     source no longer crashes the processing thread;
-  - WebP accepted as image input.
+  - WebP accepted as image input;
+  - map faces on a video works again when Start is pressed a second time
+    (frames are extracted again instead of reading an emptied temp folder).
+- **Dependency updates with security fixes:** Pillow 11.1.0 -> 13.0.0 and
+  onnx 1.18.0 -> 1.22.0 (both had published CVEs). The graph pass gives
+  byte-identical models with the new onnx.
+- The window title and `--version` show this fork's own name and version
+  (`Deep-Live-Cam-fast 1.1.0`).
 - **CUDA: models no longer fall back to the CPU silently.** With some cuDNN
   builds (seen: cuDNN 9.27, which `import torch` loads, on a Tesla T4) the
   default exhaustive conv-algorithm search finds no engine for some layers,
