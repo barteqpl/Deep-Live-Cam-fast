@@ -1,3 +1,2 @@
-name = 'Deep-Live-Cam'
-version = '2.1.5'
-edition = 'Fast 1.1.0'
+name = 'Deep-Live-Cam-fast'
+version = '1.1.0'
