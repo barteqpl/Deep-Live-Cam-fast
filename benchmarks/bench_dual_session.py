@@ -6,7 +6,7 @@ Measures aggregate throughput (swaps/sec) of:
   A) single ANE session, serial          (baseline, ~16-18/s expected)
   B) ANE + GPU sessions, one thread each (target, ~1000/56 + 1000/140 = ~25/s)
 
-If (B) is not clearly better than (A), the whole refactor in TODO.md is
+If (B) is not clearly better than (A), the dual-session refactor is
 NOT worth doing — stop and re-evaluate.
 
 Usage: python benchmarks/bench_dual_session.py [--model hyperswap_1b_256.onnx]
@@ -124,7 +124,7 @@ def main():
 
     gain = (fps_b / fps_a - 1) * 100
     print(f"\ngain vs single ANE: {gain:+.1f}%  "
-          f"({'REFACTOR VIABLE' if gain > 25 else 'NOT WORTH IT — see TODO.md abort criteria'})")
+          f"({'REFACTOR VIABLE' if gain > 25 else 'NOT WORTH IT'})")
 
 
 if __name__ == "__main__":

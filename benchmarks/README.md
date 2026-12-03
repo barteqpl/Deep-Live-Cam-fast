@@ -126,7 +126,7 @@ poisson_blend). Quality vs serial: PSNR 53 dB on the same frame index.
 
 `--dual-session` still adds a second ONNX session on the GPU (opt-in). It raises
 average FPS but has bursty frame pacing (a ~150 ms GPU frame stalls emission of
-2-3 ready ANE frames), so it stays opt-in — see TODO.md 2.3.
+2-3 ready ANE frames), so it stays opt-in.
 
 Pre-3.2 numbers, for reference: pool-through-full-`swap_face()` ANE-only was
 14.75 (+4%, GIL-bound); dual 18.3-18.9 (+29% avg but jumpy).

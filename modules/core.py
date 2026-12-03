@@ -73,8 +73,7 @@ def parse_args() -> None:
     # ~56 ms ANE frames with ~150 ms GPU frames makes frame pacing bursty:
     # ANE results wait in the reorder buffer behind each GPU frame, then flush
     # at once into the 2-slot display queue (drop-oldest) — visible stutter.
-    # Confirmed on a real camera, so it stays OPT-IN until pacing is fixed
-    # (TODO.md Faza 2.3/3.2).
+    # Confirmed on a real camera, so it stays OPT-IN until pacing is fixed.
     program.add_argument('--dual-session', help='EXPERIMENTAL: second ONNX session on GPU for hyperswap live; higher avg FPS but bursty frame pacing', dest='dual_session', action='store_true', default=False)
     program.add_argument('--no-dual-session', help=argparse.SUPPRESS, dest='dual_session', action='store_false')
     program.add_argument('--execution-provider', help='execution provider', dest='execution_provider', default=[suggest_default_execution_provider()], choices=suggest_execution_providers(), nargs='+')

@@ -1118,7 +1118,7 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event):
     When hyperswap is active (no map_faces, no many_faces) the swapper runs
     through SwapperPool (submit/collect pipeline) so that inference overlaps
     with detection/post-processing of the next frame — the main FPS gain
-    expected from the dual-session pipeline (Faza 1, TODO.md).
+    expected from the dual-session pipeline.
     """
     frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
     # Find the face_swapper module for apply_post_processing.
@@ -1145,7 +1145,7 @@ def _processing_thread_func(capture_queue, processed_queue, stop_event):
         After moving all per-frame CPU work off the worker (GIL relief), the
         single-session pool (GPU) overlaps inference with detection and
         finalization; PacedEmitter evens out the frame cadence. --dual-session
-        adds a second session on the ANE (opt-in, TODO.md 2.3). poisson_blend is
+        adds a second session on the ANE (opt-in). poisson_blend is
         excluded because the pool path carries no pre-swap full frame for it."""
         m = modules.globals.swapper_model
         # The pool builds CoreML sessions; on CUDA/CPU the serial path keeps
