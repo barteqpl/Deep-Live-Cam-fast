@@ -967,6 +967,9 @@ def update_preview(frame_number: int = 0) -> None:
     if modules.globals.source_path and modules.globals.target_path:
         update_status("Processing...")
         temp_frame = get_video_frame(modules.globals.target_path, frame_number)
+        if temp_frame is None:
+            update_status("Cannot read the target.")
+            return
         if modules.globals.nsfw_filter and check_and_ignore_nsfw(temp_frame):
             return
         source_img = cv2.imread(modules.globals.source_path)
